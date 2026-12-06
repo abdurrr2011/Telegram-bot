@@ -1,51 +1,79 @@
-import telebot,sqlite3 ,webbrowser ,feedparser,schedule , time , threading,html,re,requests
-from bs4 import BeautifulSoup
+import logging
+import os
+import sqlite3
+import threading
+from contextlib import closing
+
+import feedparser
+import requests
+import schedule
+import telebot
 from telebot import types
+from telebot.apihelper import ApiException
 
-# ---- Подключение к базе ----
-conn = sqlite3.connect('bot_users.db', check_same_thread=False)
-cursor = conn.cursor()
+TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+if not TOKEN:
+    raise SystemExit("Set TELEGRAM_BOT_TOKEN before running the bot.")
 
-# ---- Создаем таблицу пользователей, если не существует ----
-cursor.execute('''
-CREATE TABLE IF NOT EXISTS users (
-    user_id INTEGER PRIMARY KEY,
-    username TEXT,
-    first_name TEXT
-)
-''')
-conn.commit()
+try:
+    ADMIN_ID = int(os.getenv("TELEGRAM_ADMIN_ID") or "0")
+except ValueError:
+    raise SystemExit("TELEGRAM_ADMIN_ID must be a Telegram numeric user ID.")
 
-bot = telebot.TeleBot('7491328860:AAF4A5-zLQI4IWLvPjM7eBuO9ObYH9alg_0')
-
-ADMIN_ID = 5968583006   # твой ID
+DATABASE = os.getenv("TELEGRAM_BOT_DB", "bot_users.db")
+bot = telebot.TeleBot(TOKEN)
+logger = logging.getLogger(__name__)
 
 
-# ---------- Функция: сохранить пользователя ----------
+def is_admin(message):
+    return message.chat.type == "private" and message.from_user.id == ADMIN_ID
+
+
+def init_db():
+    with closing(sqlite3.connect(DATABASE)) as conn, conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY)")
+        columns = {column[1] for column in conn.execute("PRAGMA table_info(users)")}
+        for column in ("username", "first_name"):
+            if column in columns:
+                conn.execute(f"ALTER TABLE users DROP COLUMN {column}")
+
+
+def subscriber_ids():
+    with closing(sqlite3.connect(DATABASE)) as conn:
+        return [row[0] for row in conn.execute("SELECT user_id FROM users")]
+
+
 def save_user(user):
-    cursor.execute('''
-        INSERT OR IGNORE INTO users (user_id, username, first_name)
-        VALUES (?, ?, ?)
-    ''', (user.id, user.username, user.first_name))
-    conn.commit()
+    with closing(sqlite3.connect(DATABASE)) as conn, conn:
+        conn.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (user.id,))
+
 
 #Weather
 def get_weather(city):
-    api_key = "a3f2fb5de6e4a856cea6375190b134d2"  # өз API кілтіңді қой
-    url = f"http://api.openweathermap.org/data/2.5/weather?q={city}&appid={api_key}&units=metric&lang=ru"
-    response = requests.get(url)
-    if response.status_code != 200:
-        return "Город не найден или ошибка API"
-
-    data = response.json()
-    city_name = data['name']
-    temp = data['main']['temp']
-    weather = data['weather'][0]['description']
-    humidity = data['main']['humidity']
-    wind = data['wind']['speed']
-
-    return f"Погода в {city_name}:\n🌡 Температура: {temp}°C\n💧 Влажность: {humidity}%\n🌬 Ветер: {wind} м/с\n{weather.capitalize()}"
-
+    api_key = os.getenv("OPENWEATHER_API_KEY")
+    if not api_key:
+        return "Прогноз погоды пока не настроен."
+    if not city:
+        return "Введите название города текстом."
+    try:
+        response = requests.get(
+            "https://api.openweathermap.org/data/2.5/weather",
+            params={"q": city, "appid": api_key, "units": "metric", "lang": "ru"},
+            timeout=10,
+        )
+        if response.status_code == 404:
+            return "Город не найден."
+        response.raise_for_status()
+        data = response.json()
+        return (
+            f"Погода в {data['name']}:\n"
+            f"🌡 Температура: {data['main']['temp']}°C\n"
+            f"💧 Влажность: {data['main']['humidity']}%\n"
+            f"🌬 Ветер: {data['wind']['speed']} м/с\n"
+            f"{data['weather'][0]['description'].capitalize()}"
+        )
+    except (requests.RequestException, ValueError, KeyError, IndexError, TypeError):
+        return "Не удалось получить прогноз. Попробуйте позже."
 
 
 # ---------- Создаем кнопки ----------
@@ -63,61 +91,37 @@ def main_menu():
 
 
 def get_habr_news():
-    # RSS-тен соңғы жаңалықты аламыз
-    url = "https://habr.com/ru/rss/news/?fl=ru"
-    feed = feedparser.parse(url)
-    if len(feed.entries) == 0:
+    try:
+        response = requests.get("https://habr.com/ru/rss/news/", params={"fl": "ru"}, timeout=10)
+        response.raise_for_status()
+        feed = feedparser.parse(response.content)
+    except requests.RequestException:
+        return None, "Не удалось получить новости. Попробуйте позже."
+
+    if not feed.entries:
         return None, "Новости не найдены."
-
     news = feed.entries[0]
-    link = news.link
+    title = news.get("title", "Новости Хабра")
+    link = news.get("link", "https://habr.com/ru/news/")
+    return f"{title}\n\n{link}"[:4096], None
 
-    # Толық мақаланы алу
-    response = requests.get(link)
-    soup = BeautifulSoup(response.text, 'html.parser')
-
-    article_div = soup.find('div', class_='article-formatted-body')
-    if article_div:
-        full_text = article_div.get_text(separator='\n')
-        full_text = html.unescape(full_text)
-    else:
-        full_text = html.unescape(news.summary)
-
-    # Сурет алу (егер бар болса)
-    img_tag = soup.find('img')
-    image_url = img_tag['src'] if img_tag else None
-
-    return image_url, f"{news.title}\n\n{full_text}\nСсылка: {link}"
 
 # ---------------- /start ----------------
 @bot.message_handler(commands=['start'])
 def start(message):
-    save_user(message.from_user)
-
-    # ---- КНОПКАЛАР ----
-    keyboard = types.InlineKeyboardMarkup()
-    btn1 = types.InlineKeyboardButton("🌐 Открыть сайт", url="https://google.com")
-    btn2 = types.InlineKeyboardButton("ℹ️ О боте", callback_data="about_btn")
-
-    keyboard.add(btn1)
-    keyboard.add(btn2)
-
+    if message.chat.type == "private":
+        save_user(message.from_user)
     bot.send_message(
         message.chat.id,
-        f"Привет, {message.from_user.first_name}! 👋\n"
-        f"Я бот, который отправляет IT-новости!\n"
-        f"Команды: /help",
-        reply_markup=main_menu()
+        f"Привет, {message.from_user.first_name}! Я бот IT-новостей. Команды: /help",
+        reply_markup=main_menu(),
     )
+
 
 @bot.message_handler(commands=['donate'])
 def donate(message):
-    text = (
-        "Спасибо за поддержку! \n\n"
-        "Моя Kaspi Gold карта:\n"
-        "💳 4400 4303 6091 4409\n"
-        "Спасибо большое! 🙏"
-    )
+    link = os.getenv("DONATION_URL", "")
+    text = f"Спасибо за поддержку!\n{link}" if link.startswith("https://") else "Спасибо за интерес!"
     bot.send_message(message.chat.id, text)
 
 
@@ -129,7 +133,7 @@ def weather(message):
     bot.register_next_step_handler(msg, show_weather)
 
 def show_weather(message):
-    city = message.text
+    city = (message.text or "").strip()
     result = get_weather(city)
     bot.send_message(message.chat.id, result)
 
@@ -140,6 +144,7 @@ def show_weather(message):
 def help(message):
     text = (
         "/donate — поддержать автора 💳\n"
+        "/stop — отключить рассылку\n"
         "/site — открыть сайт\n"
         "/about — о боте\n"
         "/news — IT новости\n"
@@ -148,7 +153,7 @@ def help(message):
         "id — твой ID\n"
     )
 
-    if message.from_user.id == ADMIN_ID:
+    if is_admin(message):
         text += "\n🔐 Админ: /admin"
 
     bot.send_message(message.chat.id, text, reply_markup=main_menu())
@@ -163,29 +168,20 @@ def about(message):
 # ---------------- /news ----------------
 @bot.message_handler(commands=['news'])
 def news(message):
-    image_url, text = get_habr_news()
-
-    if image_url and image_url.startswith("http"):
-        try:
-            bot.send_photo(message.chat.id, photo=image_url, caption=text[:1024])
-        except:
-            # Егер фотосурет жіберу мүмкін болмаса, жай мәтін шығару
-            bot.send_message(message.chat.id, text)
-    else:
-        bot.send_message(message.chat.id, text)
-
+    text, error = get_habr_news()
+    bot.send_message(message.chat.id, text or error)
 
 
 # ---------------- /site ----------------
 @bot.message_handler(commands=['site'])
 def site(message):
-    webbrowser.open("https://www.youtube.com/watch?v=6rvv8bU3pKA")
+    bot.send_message(message.chat.id, os.getenv("BOT_SITE_URL", "https://habr.com/ru/news/"))
 
 
 # ---------------- ADMIN PANEL ----------------
 @bot.message_handler(commands=['admin'])
 def admin(message):
-    if message.from_user.id != ADMIN_ID:
+    if not is_admin(message):
         return bot.send_message(message.chat.id, "❌ Нет доступа")
 
     bot.send_message(
@@ -200,35 +196,27 @@ def admin(message):
 # ---------------- /stats ----------------
 @bot.message_handler(commands=['stats'])
 def stats(message):
-    if message.from_user.id != ADMIN_ID:
-        return
-
-    cursor.execute("SELECT COUNT(*) FROM users")
-    count = cursor.fetchone()[0]
-
-    bot.send_message(message.chat.id, f"👥 Пользователей в базе: {count}")
+    if is_admin(message):
+        bot.send_message(message.chat.id, f"👥 Пользователей в базе: {len(subscriber_ids())}")
 
 
 # ---------------- /users ----------------
 @bot.message_handler(commands=['users'])
 def users(message):
-    if message.from_user.id != ADMIN_ID:
+    if not is_admin(message):
         return
-
-    cursor.execute("SELECT user_id FROM users")
-    data = cursor.fetchall()
-
-    if not data:
-        return bot.send_message(message.chat.id, "Пользователей нет.")
-
-    text = "🧾 Список пользователей:\n" + "\n".join(str(row[0]) for row in data)
-    bot.send_message(message.chat.id, text)
+    ids = subscriber_ids()
+    if not ids:
+        bot.send_message(message.chat.id, "Пользователей нет.")
+    for offset in range(0, len(ids), 100):
+        page = "\n".join(str(user_id) for user_id in ids[offset:offset + 100])
+        bot.send_message(message.chat.id, f"Пользователи:\n{page}")
 
 
 # ---------------- BROADCAST ----------------
 @bot.message_handler(commands=['broadcast'])
 def broadcast(message):
-    if message.from_user.id != ADMIN_ID:
+    if not is_admin(message):
         return
 
     ask = bot.send_message(message.chat.id, "Введите текст рассылки:")
@@ -236,24 +224,25 @@ def broadcast(message):
 
 
 def send_all(message):
-    text = message.text
-
-    cursor.execute("SELECT user_id FROM users")
-    data = cursor.fetchall()
-
-    sent = 0
-    for row in data:
-        try:
-            bot.send_message(row[0], text)
-            sent += 1
-        except:
-            pass
-
+    if not is_admin(message) or not message.text:
+        return
+    sent = deliver(message.text)
     bot.send_message(message.chat.id, f"📨 Отправлено: {sent} пользователям")
 
 
+def deliver(text):
+    sent = 0
+    for user_id in subscriber_ids():
+        try:
+            bot.send_message(user_id, text)
+            sent += 1
+        except (ApiException, requests.RequestException):
+            logger.warning("Could not deliver a Telegram message.")
+    return sent
+
+
 # ---------------- ЧАТ + кнопки ----------------
-@bot.message_handler()
+@bot.message_handler(func=lambda message: message.text and not message.text.startswith("/"))
 def chat(message):
     msg = message.text.lower()
 
@@ -276,29 +265,36 @@ def chat(message):
 
 
 def auto_news():
-    cursor.execute("SELECT user_id FROM users")
-    users = cursor.fetchall()
-    image_url, text = get_habr_news()
+    text, _ = get_habr_news()
+    if text:
+        deliver(text)
 
-    for row in users:
-        try:
-            if image_url:
-                bot.send_photo(row[0], photo=image_url, caption=text)
-            else:
-                bot.send_message(row[0], text)
-        except:
-            pass
 
-def scheduler():
+def scheduler(stop):
     schedule.every(1).hours.do(auto_news)
-    while True:
+    while not stop.wait(1):
         schedule.run_pending()
-        time.sleep(1)
-
-t = threading.Thread(target=scheduler)
-t.start()
 
 
+@bot.message_handler(commands=["stop"])
+def unsubscribe(message):
+    if message.chat.type != "private":
+        return
+    with closing(sqlite3.connect(DATABASE)) as conn, conn:
+        conn.execute("DELETE FROM users WHERE user_id = ?", (message.from_user.id,))
+    bot.send_message(message.chat.id, "Рассылка отключена. Чтобы подписаться снова, нажмите /start.")
 
 
-bot.polling(non_stop=True)
+def main():
+    init_db()
+    stop = threading.Event()
+    worker = threading.Thread(target=scheduler, args=(stop,), daemon=True)
+    worker.start()
+    try:
+        bot.infinity_polling()
+    finally:
+        stop.set()
+
+
+if __name__ == "__main__":
+    main()
