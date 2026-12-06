@@ -3,11 +3,13 @@ import os
 import sqlite3
 import threading
 from contextlib import closing
+from urllib.parse import urlsplit
 
 import feedparser
 import requests
 import schedule
 import telebot
+from bs4 import BeautifulSoup
 from telebot import types
 from telebot.apihelper import ApiException
 
@@ -90,23 +92,75 @@ def main_menu():
     return markup
 
 
+NEWS_UNAVAILABLE = "Не удалось получить новости. Попробуйте позже."
+NEWS_EMPTY = "Новости не найдены."
+
+
 def get_habr_news():
     try:
         response = requests.get("https://habr.com/ru/rss/news/", params={"fl": "ru"}, timeout=10)
         response.raise_for_status()
         feed = feedparser.parse(response.content)
     except requests.RequestException:
-        return None, "Не удалось получить новости. Попробуйте позже."
+        return None, NEWS_UNAVAILABLE
 
     if not feed.entries:
-        return None, "Новости не найдены."
+        return None, NEWS_EMPTY
+
     news = feed.entries[0]
     title = news.get("title", "Новости Хабра")
-    link = news.get("link", "https://habr.com/ru/news/")
-    return f"{title}\n\n{link}"[:4096], None
+    link = news.get("link", "")
+    summary = BeautifulSoup(news.get("summary", ""), "html.parser")
+    article = summary
+    if allowed_habr_url(link, {"habr.com"}):
+        try:
+            response = requests.get(link, timeout=10, allow_redirects=False)
+            if response.ok and not response.is_redirect:
+                page = BeautifulSoup(response.content, "html.parser")
+                article = page.select_one(".article-formatted-body") or summary
+        except requests.RequestException:
+            pass
+    else:
+        link = "https://habr.com/ru/news/"
+
+    body = article.get_text("\n", strip=True)
+    image = article.find("img") or summary.find("img")
+    photo = image.get("src", "") if image else ""
+    if not allowed_habr_url(photo, {"habr.com", "habrastorage.org"}):
+        photo = None
+
+    heading = f"{title[:300]}\n\n"
+    footer = f"\n\n{link[:400]}"
+    limit = 4096 - len(heading) - len(footer)
+    return photo, heading + body[:limit] + footer
 
 
-# ---------------- /start ----------------
+def allowed_habr_url(url, domains):
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+        return (
+            parts.scheme == "https"
+            and not parts.username
+            and not parts.password
+            and any(host == domain or host.endswith("." + domain) for domain in domains)
+        )
+    except (TypeError, ValueError):
+        return False
+
+
+def send_news(chat_id, photo, text):
+    if photo:
+        try:
+            bot.send_photo(chat_id, photo=photo, caption=text if len(text) <= 1024 else None)
+        except (ApiException, requests.RequestException):
+            pass
+        else:
+            if len(text) <= 1024:
+                return
+    bot.send_message(chat_id, text)
+
+
 @bot.message_handler(commands=['start'])
 def start(message):
     if message.chat.type == "private":
@@ -168,8 +222,8 @@ def about(message):
 # ---------------- /news ----------------
 @bot.message_handler(commands=['news'])
 def news(message):
-    text, error = get_habr_news()
-    bot.send_message(message.chat.id, text or error)
+    photo, text = get_habr_news()
+    send_news(message.chat.id, photo, text)
 
 
 # ---------------- /site ----------------
@@ -230,11 +284,11 @@ def send_all(message):
     bot.send_message(message.chat.id, f"📨 Отправлено: {sent} пользователям")
 
 
-def deliver(text):
+def deliver(text, photo=None):
     sent = 0
     for user_id in subscriber_ids():
         try:
-            bot.send_message(user_id, text)
+            send_news(user_id, photo, text)
             sent += 1
         except (ApiException, requests.RequestException):
             logger.warning("Could not deliver a Telegram message.")
@@ -265,9 +319,9 @@ def chat(message):
 
 
 def auto_news():
-    text, _ = get_habr_news()
-    if text:
-        deliver(text)
+    photo, text = get_habr_news()
+    if text not in (NEWS_EMPTY, NEWS_UNAVAILABLE):
+        deliver(text, photo)
 
 
 def scheduler(stop):
